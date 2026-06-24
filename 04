@@ -1,0 +1,227 @@
+``sql
+-- 创建交换成绩的数据表
+create table scores (
+  id bigint primary key generated always as identity,
+  room_id text not null,          -- 房间号
+  player_name text not null,      -- 姓名
+  score text not null,            -- 成绩
+  created_at timestamptz default now()
+);
+
+-- 设置安全策略，允许所有人读取和写入（因为只是临时交换，无需登录）
+alter table scores enable row level security;
+create policy "允许所有人操作" on scores for all using (true);
+```
+
+1. 在项目左上角找到 Project URL（项目地址）和 anon public（公开密钥），记下来。
+
+---
+
+第二步：复制这个完整的网页代码
+
+新建一个文本文档（或HTML文件），把下面的代码粘贴进去。注意替换代码第8、9行的 SUPABASE_URL 和 SUPABASE_KEY 为你刚才记下来的值。
+
+```html
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>双向成绩交换</title>
+    <style>
+        * { box-sizing: border-box; font-family: -apple-system, sans-serif; }
+        body { background: #f5f7fa; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; }
+        .card { background: white; width: 100%; max-width: 400px; padding: 24px; border-radius: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); }
+        h2 { text-align: center; margin-top: 0; color: #1a1a2e; }
+        .input-group { margin-bottom: 16px; }
+        label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 5px; color: #333; }
+        input { width: 100%; padding: 12px; border: 1px solid #ddd; border-radius: 12px; font-size: 16px; }
+        button { width: 100%; padding: 14px; background: #4f46e5; color: white; border: none; border-radius: 12px; font-size: 16px; font-weight: bold; cursor: pointer; transition: 0.2s; }
+        button:disabled { background: #a5a5c9; opacity: 0.7; }
+        #status { text-align: center; margin: 16px 0; padding: 12px; border-radius: 12px; background: #f0f0f5; font-size: 15px; color: #555; }
+        #result { margin-top: 20px; background: #eef2ff; padding: 16px; border-radius: 16px; display: none; border: 2px solid #4f46e5; }
+        #result.show { display: block; }
+        .result-item { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px dashed #ccc; }
+        .result-item:last-child { border-bottom: none; }
+        .highlight { font-weight: bold; color: #4f46e5; font-size: 18px; }
+        .note { font-size: 12px; color: #888; text-align: center; margin-top: 20px; }
+        .reset-btn { background: #e0e0e0; color: #333; margin-top: 10px; }
+    </style>
+</head>
+<body>
+<div class="card">
+    <h2>🔒 成绩交换</h2>
+    <p style="text-align:center; color:#666; font-size:14px;">双方都提交后，互相可见</p >
+
+    <div class="input-group">
+        <label>🏠 房间号 (你们俩协商，如 2024001)</label>
+        <input id="roomId" placeholder="输入房间号" value="2024001">
+    </div>
+    <div class="input-group">
+        <label>👤 你的名字</label>
+        <input id="myName" placeholder="输入你的名字">
+    </div>
+    <div class="input-group">
+        <label>📊 你的成绩</label>
+        <input id="myScore" placeholder="输入你的成绩（数字或等级）">
+    </div>
+
+    <button id="submitBtn" onclick="submitScore()">提交并等待交换</button>
+    
+    <div id="status">⏳ 等待提交...</div>
+
+    <div id="result">
+        <div style="font-weight:bold; margin-bottom:10px;">✅ 交换成功！对方成绩如下：</div>
+        <div id="resultContent"></div>
+    </div>
+    <button class="reset-btn" onclick="resetRoom()">🔄 重新开始（清空本房间）</button>
+    <div class="note">* 数据实时同步，只有两人都提交才会显示</div>
+</div>
+
+<!-- 引入 Supabase SDK -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+<script>
+    // ★★★ 在这里粘贴你的 Supabase 配置 ★★★
+    const SUPABASE_URL = "https://你的项目地址.supabase.co"; 
+    const SUPABASE_KEY = "你的anon密钥"; 
+    // ===========================================
+
+    const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    let currentRoom = "";
+    let currentName = "";
+    let isCompleted = false;
+
+    // 实时监听数据库变化
+    async function listenToRoom(roomId) {
+        // 先取消旧订阅
+        if (window._channel) {
+            await supabase.removeChannel(window._channel);
+        }
+        
+        const channel = supabase.channel(`room-${roomId}`)
+            .on('postgres_changes', { 
+                event: '*', 
+                schema: 'public', 
+                table: 'scores',
+                filter: `room_id=eq.${roomId}`
+            }, (payload) => {
+                console.log('数据变化', payload);
+                checkExchange(roomId);
+            })
+            .subscribe();
+        
+        window._channel = channel;
+        // 立即检查一次
+        await checkExchange(roomId);
+    }
+
+    // 检查房间内数据
+    async function checkExchange(roomId) {
+        if (isCompleted) return;
+        
+        const { data, error } = await supabase
+            .from('scores')
+            .select('*')
+            .eq('room_id', roomId);
+
+        if (error || !data) {
+            document.getElementById('status').innerHTML = '⚠️ 查询出错，请重试';
+            return;
+        }
+
+        const players = data;
+        const statusDiv = document.getElementById('status');
+
+        if (players.length === 0) {
+            statusDiv.innerHTML = '⏳ 等待你和对手提交...';
+            document.getElementById('result').classList.remove('show');
+            return;
+        }
+
+        if (players.length === 1) {
+            const p1 = players[0];
+            if (p1.player_name === currentName) {
+                statusDiv.innerHTML = `✅ 你已提交（${p1.score}），等待对手提交...`;
+            } else {
+                statusDiv.innerHTML = `👀 对手已提交，等待你提交...`;
+            }
+            document.getElementById('result').classList.remove('show');
+            return;
+        }
+
+        // 两人都已提交（>=2条记录）
+        if (players.length >= 2) {
+            isCompleted = true;
+            document.getElementById('submitBtn').disabled = true;
+            statusDiv.innerHTML = '🎉 双方已提交！成绩已解锁！';
+            
+            // 找出自己和对手
+            const me = players.find(p => p.player_name === currentName);
+            const opponent = players.find(p => p.player_name !== currentName);
+            
+            if (me && opponent) {
+                const content = document.getElementById('resultContent');
+                content.innerHTML = `
+                    <div class="result-item"><span>👤 ${opponent.player_name}</span><span class="highlight">${opponent.score}</span></div>
+                    <div class="result-item" style="color:#888;"><span>你的成绩</span><span>${me.score}</span></div>
+                `;
+                document.getElementById('result').classList.add('show');
+            }
+        }
+    }
+
+    // 提交成绩
+    async function submitScore() {
+        const roomId = document.getElementById('roomId').value.trim();
+        const name = document.getElementById('myName').value.trim();
+        const score = document.getElementById('myScore').value.trim();
+
+        if (!roomId || !name || !score) {
+            alert('请完整填写房间号、姓名和成绩！');
+            return;
+        }
+
+        currentRoom = roomId;
+        currentName = name;
+        document.getElementById('submitBtn').disabled = true;
+        document.getElementById('status').innerHTML = '⏳ 提交中...';
+
+        // 删除该房间下该用户旧数据（防止重复）
+        await supabase.from('scores').delete().eq('room_id', roomId).eq('player_name', name);
+
+        // 插入新数据
+        const { error } = await supabase
+            .from('scores')
+            .insert({ room_id: roomId, player_name: name, score: score });
+
+        if (error) {
+            alert('提交失败：' + error.message);
+            document.getElementById('submitBtn').disabled = false;
+            return;
+        }
+
+        document.getElementById('status').innerHTML = '✅ 提交成功，等待对手...';
+        // 开始监听这个房间
+        await listenToRoom(roomId);
+    }
+
+    // 重置（清空房间数据，只删自己的会破坏逻辑，这里直接清空整个房间以便重来）
+    async function resetRoom() {
+        const roomId = document.getElementById('roomId').value.trim();
+        if (!roomId) return;
+        if (!confirm(`确定要清空房间 "${roomId}" 的所有记录吗？（双方都需要重新提交）`)) return;
+        
+        await supabase.from('scores').delete().eq('room_id', roomId);
+        document.getElementById('result').classList.remove('show');
+        document.getElementById('status').innerHTML = '🔄 已重置，请重新提交';
+        document.getElementById('submitBtn').disabled = false;
+        isCompleted = false;
+        if (window._channel) {
+            await supabase.removeChannel(window._channel);
+        }
+    }
+</script>
+</body>
+</html>
+```
